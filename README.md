@@ -23,6 +23,8 @@ dependency, not build output.
 *** Begin Patch
 *** Add File: hello.txt
 +Hello world.
+
+Second line of the new file.
 *** Update File: example.txt
 @@
  Hello from the original text file.

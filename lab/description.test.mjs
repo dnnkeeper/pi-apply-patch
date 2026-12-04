@@ -27,7 +27,8 @@ check("example patch applies with zero failures", applied.failures.length === 0,
 const updated = await readFile(path.join(ROOT, "example.txt"), "utf-8");
 check("example added the line", updated.includes("Second line added."), updated);
 check("example renamed the tail via @@ hint", updated.includes("new tail") && !updated.includes("old tail"), updated);
-check("example created the new file", (await readFile(path.join(ROOT, "hello.txt"), "utf-8")).trim() === "Hello world.");
+const hello = await readFile(path.join(ROOT, "hello.txt"), "utf-8");
+check("example created the new file with a lone-+ blank line", hello === "Hello world.\n\nThis line follows a blank one.\n", JSON.stringify(hello));
 check("example deleted the file", await readFile(path.join(ROOT, "obsolete.txt"), "utf-8").then(() => false, () => true));
 
 // 2. Every rule the description states is checkable in the text itself.
@@ -38,6 +39,8 @@ check("says a patch without the envelope is rejected", D.includes("as its first 
 check("names all three hunk headers", ["Add File", "Update File", "Delete File"].every((h) => D.includes(h)));
 check("warns off unified-diff ranges", D.includes("@@ -1 +1,2 @@"));
 check("states Add File has no @@", /Add File: no '@@'/.test(D));
+check("states a truly empty line is rejected", D.includes("truly empty line is rejected"));
+check("example demonstrates the lone-+ blank line", /\n\+\n/.test(example));
 check("states verbatim context", /VERBATIM/.test(D));
 check("states top-to-bottom order", /top-to-bottom/.test(D));
 check("names End of File", D.includes("*** End of File"));

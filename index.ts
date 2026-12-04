@@ -368,37 +368,39 @@ export const APPLY_PATCH_FREEFORM_DESCRIPTION =
 	"START AND END EVERY PATCH WITH THE ENVELOPE — a patch without '*** Begin Patch' as its first line is rejected:\n" +
 	"*** Begin Patch\\n<one or more hunks>\\n*** End Patch\n" +
 	"Edit files by sending ONE such patch as raw text — this is a FREEFORM tool, so the patch is NOT JSON and must not be quoted or escaped. " +
-	"The patch text is the `input` argument. Next to it there is an optional `verify` argument: input = what to change, verify = what must be true afterwards. " +
+	"The patch text is the `input` argument. " +
 	"If your tool schema shows a `verify` argument, use it (see USE verify below) instead of reading the files again afterwards.\n" +
 	"\n" +
 	"Hunk headers: '*** Add File: <path>', '*** Update File: <path>' (optionally followed by '*** Move to: <path>'), '*** Delete File: <path>'. " +
 	"Any number of hunks, any mix of files, one call.\n" +
 	"\n" +
-	"USE verify — this is the difference between 'I edited some lines' and 'the change is true'. Pass it whenever the request is project-wide or negative: " +
-	"'everywhere', 'all files', 'nothing left', 'remove', 'rename', 'deprecate', or whenever you would otherwise grep/read the result to be sure. " +
+	"USE verify — what must be true after the patch; the difference between 'I edited some lines' and 'the change is true'. Pass it whenever the request is project-wide or negative: " +
+	"'everywhere', 'all files', 'nothing left', 'remove', 'rename', 'deprecate'. " +
 	"It runs in this same call and answers with one line — 'VERIFY_OK checks=N files=M' or 'VERIFY_FAIL ...' with file:line — so the follow-up grep or read is redundant. " +
-	"Shape: [{\"path\": \"**/*.md\", \"mustNotContain\": [\"OldName\"]}, {\"path\": \"docs/x.md\", \"mustContain\": [\"NewName\"]}]. " +
+	"Shape: [{\"path\": \"**/*.md\", \"mustNotContain\": [\"Old\"], \"mustContain\": [\"New\"]}]. " +
 	"needles are case-sensitive literal substrings (no regex); path is a file, a directory or a glob (** spans directories, * stays inside one segment), and omitting path checks only the files this patch wrote. " +
 	"A failing check does NOT roll the write back: it names what still violates the invariant so the next call can fix it.\n" +
 	"\n" +
 	"LINE RULES (this is where patches usually fail):\n" +
 	"- every line inside a hunk starts with exactly one of ' ' (unchanged), '-' (removed) or '+' (added); nothing else may start a line.\n" +
-	"- Add File: no '@@' line at all; every content line starts with '+', and a blank line is a lone '+'.\n" +
-	"- Update File: each change block starts with a bare '@@' line, or '@@ <text>' where <text> must be a line that EXISTS in the file: it is searched as an anchor and the block is rejected if it is not found, but it does not control where the edit lands (the '-'/' ' lines below it do). Never use it as a comment or a label. Never write unified-diff ranges such as '@@ -1 +1,2 @@'. " +
+	"- Add File: no '@@' line at all; every content line starts with '+'. A blank content line is a LONE '+' — a truly empty line is rejected. Most whole-file patches die here: prefix every line, blank ones included.\n" +
+	"- Update File: each change block starts with a bare '@@' line, or '@@ <text>' where <text> must be a line that EXISTS in the file: it is searched as an anchor and the block is rejected if absent; it does not control placement (the '-'/' ' lines below it do). Never use it as a comment or a label. Never write unified-diff ranges such as '@@ -1 +1,2 @@'. " +
 	"'*** End of File' as the last line of a block means 'anchor at the end of the file'.\n" +
 	"- context lines must be copied VERBATIM from the file, indentation and trailing spaces included: the patch matches text, it does not paraphrase. Include 3 lines of surrounding context so the anchor is unique.\n" +
 	"- hunks apply top-to-bottom, each against the result of the previous one; a later hunk sees earlier edits.\n" +
 	"- duplicate anchors are rejected before writing: add unique context, or use '*** End of File' for the last occurrence.\n" +
 	"- a whole-file rewrite is either Delete File now + Add File in a later call, or one Update File whose '-' lines are the entire old content.\n" +
 	"\n" +
-	"AFTER SUCCESS: do not re-read the files you just edited to confirm the patch landed — the result lists what changed, and verify covers the rest. " +
+	"AFTER SUCCESS: do not re-read the files you just edited — the result lists what changed, and verify covers the rest. " +
 	"AFTER FAILURE: never resend the same patch. The error quotes the closest actual text with line numbers; rebuild the context lines from that quote.\n" +
 	"\n" +
 	"EXAMPLE\n" +
-	"*** Begin Patch\n" +
-	"*** Add File: hello.txt\n" +
-	"+Hello world.\n" +
-	"*** Update File: example.txt\n" +
+"*** Begin Patch\n" +
+"*** Add File: hello.txt\n" +
+"+Hello world.\n" +
+"+\n" +
+"+This line follows a blank one.\n" +
+"*** Update File: example.txt\n" +
 	"@@\n" +
 	" Hello from the original text file.\n" +
 	"+Second line added.\n" +
@@ -1234,7 +1236,10 @@ function parsePatch(patchText: string): ParsedPatch[] {
 					break;
 				}
 				if (!nextLine.startsWith("+")) {
-					throw new PatchParseError(`Invalid patch format: Add File lines must start with '+'`);
+					const detail = nextLine.trim() === ""
+						? "an empty line is not allowed — a blank content line is a lone '+'"
+						: `got: '${nextLine}'`;
+					throw new PatchParseError(`Invalid patch format at line ${index + 1}: Add File content lines must start with '+' (${detail})`);
 				}
 				contentLines.push(nextLine.slice(1));
 				index++;
@@ -1925,7 +1930,7 @@ export function createApplyPatchTool(): ApplyPatchToolDefinition {
 		promptSnippet: "Apply Codex-format file patches with apply_patch",
 		promptGuidelines: [
 			"Use apply_patch for file edits instead of mutating files through bash, Python scripts, heredocs, or shell redirection.",
-			"In *** Add File *** hunks there is no @@ line: every content line, including blank ones, must start with +.",
+			"In *** Add File *** hunks there is no @@ line: every content line, including blank ones, must start with + (a blank file line is a lone '+', never an empty line).",
 			"An anchor that matches several places is unsafe: extend the hunk with unique surrounding lines until the pattern matches exactly one place. Use '*** End of File' to target the last occurrence explicitly.",
 			"Rename/remove/'everywhere'/'all files' → pass `verify` in the SAME call (mustNotContain the old name, mustContain the new one across a glob) instead of reading or grepping afterwards; a VERIFY_FAIL means the write happened but the invariant does not hold.",
 			"After apply_patch succeeds, do not re-read the edited files just to confirm the patch applied.",
