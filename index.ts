@@ -63,9 +63,17 @@ type ParsedPatch =
 	| { type: "delete"; filePath: string }
 	| { type: "update"; filePath: string; movePath?: string; chunks: PatchChunk[] };
 
+type PatchLineMatch = "exact" | "prefix" | "suffix" | "contains";
+
+/**
+ * One line of a chunk's search pattern. `exact` compares the whole line; the other modes match a
+ * fragment, so a very long line does not have to be quoted in full.
+ */
+type PatchPatternLine = { text: string; match: PatchLineMatch };
+
 type PatchChunk = {
 	changeContexts: string[];
-	oldLines: string[];
+	oldLines: PatchPatternLine[];
 	newLines: string[];
 	contextLineIndices: ContextLineIndex[];
 	isEndOfFile: boolean;
@@ -376,17 +384,18 @@ export const APPLY_PATCH_FREEFORM_DESCRIPTION =
 	"\n" +
 	"USE verify — what must be true after the patch; the difference between 'I edited some lines' and 'the change is true'. Pass it whenever the request is project-wide or negative: " +
 	"'everywhere', 'all files', 'nothing left', 'remove', 'rename', 'deprecate'. " +
-	"It runs in this same call and answers with one line — 'VERIFY_OK checks=N files=M' or 'VERIFY_FAIL ...' with file:line — so the follow-up grep or read is redundant. " +
+	"It answers in this same call with 'VERIFY_OK checks=N files=M' or 'VERIFY_FAIL ...' (file:line), so a follow-up grep or read is redundant. " +
 	"Shape: [{\"path\": \"**/*.md\", \"mustNotContain\": [\"Old\"], \"mustContain\": [\"New\"]}]. " +
-	"needles are case-sensitive literal substrings (no regex); path is a file, a directory or a glob (** spans directories, * stays inside one segment), and omitting path checks only the files this patch wrote. " +
+	"needles are case-sensitive literal substrings (no regex); path is a file, directory or glob; omitting it checks only the files this patch wrote. " +
 	"A failing check does NOT roll the write back: it names what still violates the invariant so the next call can fix it.\n" +
 	"\n" +
 	"LINE RULES (this is where patches usually fail):\n" +
-	"- every line inside a hunk starts with exactly one of ' ' (unchanged), '-' (removed) or '+' (added); nothing else may start a line.\n" +
+	"- hunk lines start with ' ' (context), '-' (removed), '+' (added), or a partial marker (below); nothing else may start a line.\n" +
 	"- Add File: no '@@' line at all; every content line starts with '+'. A blank content line is a LONE '+' — a truly empty line is rejected. Most whole-file patches die here: prefix every line, blank ones included.\n" +
 	"- Update File: each change block starts with a bare '@@' line, or '@@ <text>' where <text> must be a line that EXISTS in the file: it is searched as an anchor and the block is rejected if absent; it does not control placement (the '-'/' ' lines below it do). Never use it as a comment or a label. Never write unified-diff ranges such as '@@ -1 +1,2 @@'. " +
 	"'*** End of File' as the last line of a block means 'anchor at the end of the file'.\n" +
 	"- context lines must be copied VERBATIM from the file, indentation and trailing spaces included: the patch matches text, it does not paraphrase. Include 3 lines of surrounding context so the anchor is unique.\n" +
+	"- long line? partial anchors on a context or '-' line: '~' prefix, '$' suffix, '*' contains (`~-export const X =`, `$-; //end`, `*-needle`); '+' lines stay literal.\n" +
 	"- hunks apply top-to-bottom, each against the result of the previous one; a later hunk sees earlier edits.\n" +
 	"- duplicate anchors are rejected before writing: add unique context, or use '*** End of File' for the last occurrence.\n" +
 	"- a whole-file rewrite is either Delete File now + Add File in a later call, or one Update File whose '-' lines are the entire old content.\n" +
@@ -425,6 +434,8 @@ change_move: "*** Move to: " filename LF
 change: (change_context | change_line)+ eof_line?
 change_context: ("@@" | "@@ " /(.+)/) LF
 change_line: ("+" | "-" | " ") /(.*)/ LF
+           | partial_change
+partial_change: ("~" | "$" | "*") ("-" | " ") /(.*)/ LF
 eof_line: "*** End of File" LF
 
 %import common.LF
@@ -463,9 +474,42 @@ function normalizeSeekLine(line: string): string {
 		.replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ");
 }
 
+const EXACT_MATCH_MODE = "exact" as const;
+
+function exactPatternLine(text: string): PatchPatternLine {
+	return { text, match: EXACT_MATCH_MODE };
+}
+
+function lineMatchesPattern(line: string, pattern: PatchPatternLine): boolean {
+	switch (pattern.match) {
+		case "prefix":
+			return line.startsWith(pattern.text);
+		case "suffix":
+			return line.endsWith(pattern.text);
+		case "contains":
+			return line.includes(pattern.text);
+		default:
+			return line === pattern.text;
+	}
+}
+
+/** How a partial-anchor line appears in error messages: `~text`, `$text`, `*text`. */
+function formatPatternLine(pattern: PatchPatternLine): string {
+	switch (pattern.match) {
+		case "prefix":
+			return `~${pattern.text}`;
+		case "suffix":
+			return `$${pattern.text}`;
+		case "contains":
+			return `*${pattern.text}`;
+		default:
+			return pattern.text;
+	}
+}
+
 function seekSequence(
 	lines: string[],
-	pattern: string[],
+	pattern: PatchPatternLine[],
 	start: number,
 	eof: boolean,
 ): { index: number; fuzz: 0 | 1 | 100 | 10000 } | undefined {
@@ -478,65 +522,46 @@ function seekSequence(
 
 	const searchStart = eof && lines.length >= pattern.length ? lines.length - pattern.length : start;
 	const lastStart = lines.length - pattern.length;
-	const matches = (index: number, compare: (left: string, right: string) => boolean): boolean => {
-		for (let patternIndex = 0; patternIndex < pattern.length; patternIndex++) {
-			const line = lines[index + patternIndex];
-			const expected = pattern[patternIndex];
-			if (line === undefined || expected === undefined || !compare(line, expected)) {
-				return false;
-			}
-		}
-		return true;
-	};
-	const matchesPrepared = (index: number, preparedLines: string[], preparedPattern: string[]): boolean => {
+	const matchesPrepared = (index: number, preparedLines: string[], preparedPattern: PatchPatternLine[]): boolean => {
 		for (let patternIndex = 0; patternIndex < preparedPattern.length; patternIndex++) {
 			const line = preparedLines[index + patternIndex];
 			const expected = preparedPattern[patternIndex];
-			if (line === undefined || expected === undefined || line !== expected) {
+			if (line === undefined || expected === undefined || !lineMatchesPattern(line, expected)) {
 				return false;
 			}
 		}
 		return true;
 	};
 
-	for (let index = searchStart; index <= lastStart; index++) {
-		if (matches(index, (line, expected) => line === expected)) {
-			return { index, fuzz: 0 };
-		}
-	}
-	const linesTrimEnd = lines.map((line) => line.trimEnd());
-	const patternTrimEnd = pattern.map((line) => line.trimEnd());
-	for (let index = searchStart; index <= lastStart; index++) {
-		if (matchesPrepared(index, linesTrimEnd, patternTrimEnd)) {
-			return { index, fuzz: 1 };
-		}
-	}
-	const linesTrim = lines.map((line) => line.trim());
-	const patternTrim = pattern.map((line) => line.trim());
-	for (let index = searchStart; index <= lastStart; index++) {
-		if (matchesPrepared(index, linesTrim, patternTrim)) {
-			return { index, fuzz: 100 };
-		}
-	}
-	const linesNormalized = lines.map(normalizeSeekLine);
-	const patternNormalized = pattern.map(normalizeSeekLine);
-	for (let index = searchStart; index <= lastStart; index++) {
-		if (matchesPrepared(index, linesNormalized, patternNormalized)) {
-			return { index, fuzz: 10000 };
+	const passes: Array<{ transform: (text: string) => string; fuzz: 0 | 1 | 100 | 10000 }> = [
+		{ transform: (text) => text, fuzz: 0 },
+		{ transform: (text) => text.trimEnd(), fuzz: 1 },
+		{ transform: (text) => text.trim(), fuzz: 100 },
+		{ transform: normalizeSeekLine, fuzz: 10000 },
+	];
+	for (const pass of passes) {
+		const preparedLines = lines.map(pass.transform);
+		const preparedPattern = pattern.map((line) => ({ text: pass.transform(line.text), match: line.match }));
+		for (let index = searchStart; index <= lastStart; index++) {
+			if (matchesPrepared(index, preparedLines, preparedPattern)) {
+				return { index, fuzz: pass.fuzz };
+			}
 		}
 	}
 
 	return undefined;
 }
 
-/** 0-based start indices of every exact full-file occurrence of the pattern. */
-function findExactMatches(lines: string[], pattern: string[]): number[] {
+/** 0-based start indices of every occurrence of the pattern (partial lines included). */
+function findPatternMatches(lines: string[], pattern: PatchPatternLine[]): number[] {
 	if (pattern.length === 0) return [];
 	const matches: number[] = [];
 	for (let index = 0; index + pattern.length <= lines.length; index++) {
 		let matched = true;
 		for (let patternIndex = 0; patternIndex < pattern.length; patternIndex++) {
-			if (lines[index + patternIndex] !== pattern[patternIndex]) {
+			const line = lines[index + patternIndex];
+			const expected = pattern[patternIndex];
+			if (line === undefined || expected === undefined || !lineMatchesPattern(line, expected)) {
 				matched = false;
 				break;
 			}
@@ -559,7 +584,7 @@ type ClosestWindow = { index: number; matched: number; total: number; pairs: Clo
 function truncateMatchLine(line: string): string {
 	return line.length > CLOSEST_MATCH_MAX_WIDTH ? line.slice(0, CLOSEST_MATCH_MAX_WIDTH - 3) + "..." : line;
 }
-function findClosestWindow(lines: string[], pattern: string[], startIndex: number, maxPairs = CLOSEST_MATCH_MAX_PAIRS): ClosestWindow | undefined {
+function findClosestWindow(lines: string[], pattern: PatchPatternLine[], startIndex: number, maxPairs = CLOSEST_MATCH_MAX_PAIRS): ClosestWindow | undefined {
 	if (pattern.length === 0 || pattern.length > lines.length) return undefined;
 	let best: ClosestWindow | undefined;
 	const lastStart = lines.length - pattern.length;
@@ -568,9 +593,11 @@ function findClosestWindow(lines: string[], pattern: string[], startIndex: numbe
 		const pairs: ClosestWindowPair[] = [];
 		for (let i = 0; i < pattern.length; i++) {
 			const actual = lines[s + i] ?? "";
-			const expected = pattern[i] ?? "";
-			if (actual.trim() === expected.trim()) matched++;
-			else if (pairs.length < maxPairs) pairs.push({ expected: truncateMatchLine(expected), actual: truncateMatchLine(actual), fileLine: s + i + 1 });
+			const expected = pattern[i];
+			if (expected === undefined) continue;
+			const matches = lineMatchesPattern(actual.trim(), { text: expected.text.trim(), match: expected.match });
+			if (matches) matched++;
+			else if (pairs.length < maxPairs) pairs.push({ expected: truncateMatchLine(formatPatternLine(expected)), actual: truncateMatchLine(actual), fileLine: s + i + 1 });
 		}
 		if (!best || matched > best.matched) {
 			best = { index: s, matched, total: pattern.length, pairs };
@@ -579,7 +606,7 @@ function findClosestWindow(lines: string[], pattern: string[], startIndex: numbe
 	}
 	return best;
 }
-function formatClosestMatch(filePath: string, pattern: string[], startIndex: number, lines: string[]): string {
+function formatClosestMatch(filePath: string, pattern: PatchPatternLine[], startIndex: number, lines: string[]): string {
 	const closest = findClosestWindow(lines, pattern, startIndex);
 	if (!closest || closest.matched === 0) {
 		return `No similar block found in ${filePath} — the file may have changed; re-read it and rebuild the hunk. Nothing was written.`;
@@ -1299,7 +1326,7 @@ function parsePatch(patchText: string): ParsedPatch[] {
 					throw new PatchParseError(`Expected update hunk to start with a @@ context marker, got: '${nextLine}'`);
 				}
 
-				const oldLines: string[] = [];
+				const oldLines: PatchPatternLine[] = [];
 				const newLines: string[] = [];
 				const contextLineIndices: ContextLineIndex[] = [];
 				let isEndOfFile = false;
@@ -1317,25 +1344,39 @@ function parsePatch(patchText: string): ParsedPatch[] {
 					if (hunkLine.startsWith("@@") || hunkLine.startsWith("*** ")) {
 						break;
 					}
-					const prefix = hunkLine[0];
-					const value = hunkLine.slice(1);
+					const first = hunkLine[0];
+					const partialMatch =
+						first === "~" ? "prefix" : first === "$" ? "suffix" : first === "*" ? "contains" : undefined;
+					const prefix = partialMatch === undefined ? first : hunkLine[1];
+					const value = partialMatch === undefined ? hunkLine.slice(1) : hunkLine.slice(2);
+					const patternLine = (text: string): PatchPatternLine => ({ text, match: partialMatch ?? EXACT_MATCH_MODE });
+					if (partialMatch !== undefined && prefix !== " " && prefix !== "-") {
+						throw new PatchParseError(
+							`Partial anchor '${hunkLine}' must be a context line ('${first} ${value}') or a removed line ('${first}-${value}'). '+' lines are literal new content and cannot be partial.`,
+						);
+					}
+					if (partialMatch !== undefined && value.length === 0) {
+						throw new PatchParseError(
+							`Partial anchor '${hunkLine}' has no text. Give a fragment: '${first} ' for context or '${first}-' for removal.`,
+						);
+					}
 					if (prefix === undefined) {
 						contextLineIndices.push([oldLines.length, newLines.length]);
-						oldLines.push("");
+						oldLines.push(patternLine(""));
 						newLines.push("");
 					} else if (prefix === " ") {
 						contextLineIndices.push([oldLines.length, newLines.length]);
-						oldLines.push(value);
+						oldLines.push(patternLine(value));
 						newLines.push(value);
 					} else if (prefix === "-") {
-						oldLines.push(value);
+						oldLines.push(patternLine(value));
 					} else if (prefix === "+") {
 						newLines.push(value);
 					} else if (parsedLines > 0) {
 						break;
 					} else {
 						throw new PatchParseError(
-							`Unexpected line found in update hunk: '${hunkLine}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)`,
+							`Unexpected line found in update hunk: '${hunkLine}'. Every line should start with ' ' (context line), '+' (added line), '-' (removed line), or a partial anchor '~' (prefix), '$' (suffix), or '*' (contains) followed by ' ' or '-'.`,
 						);
 					}
 					parsedLines++;
@@ -1410,9 +1451,9 @@ function replaceChunks(
 		const originalLines = source.texts;
 		let lineIndex = 0;
 		for (const changeContext of chunk.changeContexts) {
-			const contextMatch = seekSequence(originalLines, [changeContext], lineIndex, false);
+			const contextMatch = seekSequence(originalLines, [exactPatternLine(changeContext)], lineIndex, false);
 			if (contextMatch === undefined) {
-				throw new PatchApplicationError(`Failed to find context '${changeContext}' in ${filePath}\n${formatClosestMatch(filePath, [changeContext], lineIndex, originalLines)}`);
+				throw new PatchApplicationError(`Failed to find context '${changeContext}' in ${filePath}\n${formatClosestMatch(filePath, [exactPatternLine(changeContext)], lineIndex, originalLines)}`);
 			}
 			fuzz += contextMatch.fuzz;
 			lineIndex = contextMatch.index + 1;
@@ -1430,7 +1471,7 @@ function replaceChunks(
 		// Search always starts at 0 on the CURRENT content: the patch orders chunks by intent,
 		// and every earlier chunk is already materialized.
 		let foundAt = seekSequence(originalLines, pattern, 0, chunk.isEndOfFile);
-		if (foundAt === undefined && pattern[pattern.length - 1] === "") {
+		if (foundAt === undefined && pattern[pattern.length - 1]?.text === "") {
 			pattern = pattern.slice(0, -1);
 			if (newLines[newLines.length - 1] === "") {
 				newLines = newLines.slice(0, -1);
@@ -1439,20 +1480,21 @@ function replaceChunks(
 		}
 
 		if (foundAt === undefined) {
-			throw new PatchApplicationError(`Failed to find expected lines in ${filePath} (${pattern.length} lines).\nExpected (first ${CLOSEST_MATCH_MAX_EXPECTED}):\n${formatExpectedLines(pattern)}\n${formatClosestMatch(filePath, pattern, 0, originalLines)}\nHint: chunks apply top-to-bottom; each chunk sees the file after the previous chunks of this patch. If this chunk was written against the untouched file, split it into a separate apply_patch call.`);
+			const displayPattern = pattern.map(formatPatternLine);
+			throw new PatchApplicationError(`Failed to find expected lines in ${filePath} (${pattern.length} lines).\nExpected (first ${CLOSEST_MATCH_MAX_EXPECTED}):\n${formatExpectedLines(displayPattern)}\n${formatClosestMatch(filePath, pattern, 0, originalLines)}\nHint: chunks apply top-to-bottom; each chunk sees the file after the previous chunks of this patch. If this chunk was written against the untouched file, split it into a separate apply_patch call.`);
 		}
 
 		fuzz += foundAt.fuzz;
 		// `*** End of File` is an explicit choice of the last occurrence, so duplicate matches
 		// elsewhere are not ambiguous there. Every other duplicate is unsafe by default.
 		if (!chunk.isEndOfFile) {
-			const occurrences = findExactMatches(originalLines, pattern);
+			const occurrences = findPatternMatches(originalLines, pattern);
 			if (occurrences.length > 1) {
 				if (rejectAmbiguous) {
 					throw new PatchApplicationError(
 						formatAmbiguousAnchor(
 							filePath,
-							pattern,
+							pattern.map(formatPatternLine),
 							occurrences.map((index) => index + 1),
 						),
 					);
@@ -1463,11 +1505,24 @@ function replaceChunks(
 				}
 			}
 		}
+		// Context lines are kept as they are in the file. An exact context line already equals its
+		// pattern, but a partial context line (`~`/`$`/`*`) must take the matched source text;
+		// otherwise the prefix itself would be written over the real line.
+		const replacementLines = [...newLines];
+		for (const [oldContext, newContext] of chunk.contextLineIndices) {
+			if (oldContext >= pattern.length || newContext >= replacementLines.length) {
+				continue;
+			}
+			const actual = originalLines[foundAt.index + oldContext];
+			if (actual !== undefined) {
+				replacementLines[newContext] = actual;
+			}
+		}
 		// Sequential rewrite of the matched region. Context lines inside the chunk are already
 		// part of `pattern`; a plain span replacement keeps their exact text and endings, and
 		// inserted lines take the file's preferred ending via source.replace.
 		current = source.replace([
-			{ start: foundAt.index, oldLength: pattern.length, newLines },
+			{ start: foundAt.index, oldLength: pattern.length, newLines: replacementLines },
 		]);
 	}
 
@@ -1932,6 +1987,7 @@ export function createApplyPatchTool(): ApplyPatchToolDefinition {
 			"Use apply_patch for file edits instead of mutating files through bash, Python scripts, heredocs, or shell redirection.",
 			"In *** Add File *** hunks there is no @@ line: every content line, including blank ones, must start with + (a blank file line is a lone '+', never an empty line).",
 			"An anchor that matches several places is unsafe: extend the hunk with unique surrounding lines until the pattern matches exactly one place. Use '*** End of File' to target the last occurrence explicitly.",
+			"For a very long line, use a partial anchor instead of quoting it: '~-' prefix, '$-' suffix, '*-' contains (context variants '~ ', '$ ', '* '); '+' lines stay literal.",
 			"Rename/remove/'everywhere'/'all files' → pass `verify` in the SAME call (mustNotContain the old name, mustContain the new one across a glob) instead of reading or grepping afterwards; a VERIFY_FAIL means the write happened but the invariant does not hold.",
 			"After apply_patch succeeds, do not re-read the edited files just to confirm the patch applied.",
 		],

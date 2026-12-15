@@ -37,10 +37,33 @@ Three hunk types:
 | Hunk | What it does |
 | --- | --- |
 | `*** Add File: <path>` | Creates a file. No `@@` line; every content line starts with `+` (a blank file line is a lone `+`). Refuses to overwrite an existing path. |
-| `*** Update File: <path>` | Edits in place, optionally followed by `*** Move to: <path>`. Each chunk starts with a bare `@@`; unchanged lines are prefixed with one space, removals with `-`, additions with `+`. Context must match the file exactly. `@@ <text>` is not a comment: `<text>` must be a line that exists in the file (it is searched as an anchor and the block is rejected when it is absent), but it does not steer placement — the `-`/` ` lines below it do. |
+| `*** Update File: <path>` | Edits in place, optionally followed by `*** Move to: <path>`. Each chunk starts with a bare `@@`; unchanged lines are prefixed with one space, removals with `-`, additions with `+`. Context must match the file exactly (or use a [partial anchor](#partial-anchors-for-long-lines)). `@@ <text>` is not a comment: `<text>` must be a line that exists in the file (it is searched as an anchor and the block is rejected when it is absent), but it does not steer placement — the `-`/` ` lines below it do. |
 | `*** Delete File: <path>` | Deletes a file. Header only, no body. |
 
 One patch may hold hunks for several files. Chunks inside a single `Update File` apply top to bottom, so a later chunk sees the result of the previous one.
+
+### Partial anchors for long lines
+
+A context or removed line can match a fragment instead of the whole line, which matters for minified
+or otherwise very long lines:
+
+| Form | Matches a line that… |
+| --- | --- |
+| `~-text` (context: `~ text`) | starts with `text` |
+| `$-text` (context: `$ text`) | ends with `text` |
+| `*-text` (context: `* text`) | contains `text` |
+
+The whole matched line is what gets removed or replaced, so the `+` side stays literal. Exact matching
+is still the default: `-text` keeps its old meaning even when `text` starts with `~`, `$` or `*`,
+because the marker is the first character of the hunk line, before the diff sign. Partial lines obey
+the same ambiguity policy: two matching lines are rejected unless `ambiguous` is set to `first`.
+
+```
+*** Update File: dist/app.js
+@@
+~-const CONFIG={api:
++const CONFIG={api:"http://localhost:3000",debug:true};
+```
 
 ### Arguments
 
@@ -145,9 +168,10 @@ patch is constrained by the Codex Lark grammar; everyone else gets the plain fun
 
 ```sh
 node lab/verify.test.mjs        # verify.ts: scopes, globs, needles, verdict formatting — 30 checks, no SDK
-node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold — 23 checks
-node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating — 11 checks
-node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging — 26 checks
+node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold - 26 checks
+node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating - 11 checks
+node lab/partial-anchors.test.mjs # prefix/suffix/contains anchors, partial context, ambiguity, CRLF - 22 checks
+node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging - 26 checks
 node lab/preview.test.mjs       # preview bounds: hunked diff, large add/delete caps, long lines — 16 checks
 node lab/render.test.mjs        # TUI renderer: diff colours, collapse/expand, failures, CRLF — 35 checks
 node lab/e2e-jiti.test.mjs      # index.ts through jiti: real patch + verify round-trip — 14 checks
@@ -201,7 +225,7 @@ The mode is read from `<agent-dir>/apply-patch.json` (usually `~/.pi/agent/apply
 
 ### Ambiguous anchors
 
-`ambiguous` controls what happens when a chunk's `-`/` ` lines match several places in the file:
+`ambiguous` controls what happens when a chunk's `-`/` ` lines (exact or partial) match several places in the file:
 
 | Value | Behaviour |
 | --- | --- |

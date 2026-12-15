@@ -44,6 +44,7 @@ check("example demonstrates the lone-+ blank line", /\n\+\n/.test(example));
 check("states verbatim context", /VERBATIM/.test(D));
 check("states top-to-bottom order", /top-to-bottom/.test(D));
 check("names End of File", D.includes("*** End of File"));
+check("documents partial anchors", /partial anchor/.test(D) && /~-/.test(D) && /\$-/.test(D) && /\*-/.test(D));
 check("says verify is conditional on the schema", /If your tool schema shows a `verify` argument/.test(D));
 check("names the trigger words for verify", /rename/.test(D) && /everywhere/.test(D) && /all files/.test(D));
 check("says the follow-up grep/read is redundant", /redundant/.test(D));
