@@ -1,4 +1,4 @@
-import { mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -183,6 +183,8 @@ export type ApplyPatchResult = {
 		fuzz: number;
 		warnings: string[];
 		noOps: string[];
+		/** Model-visible notes about whitespace-tolerant matches (indentation, trailing spaces). */
+		fuzzNotes: string[];
 	};
 };
 
@@ -392,13 +394,13 @@ export const APPLY_PATCH_FREEFORM_DESCRIPTION =
 	"LINE RULES (this is where patches usually fail):\n" +
 	"- hunk lines start with ' ' (context), '-' (removed), '+' (added), or a partial marker (below); nothing else may start a line.\n" +
 	"- Add File: no '@@' line at all; every content line starts with '+'. A blank content line is a LONE '+' — a truly empty line is rejected. Most whole-file patches die here: prefix every line, blank ones included.\n" +
-	"- Update File: each change block starts with a bare '@@' line, or '@@ <text>' where <text> must be a line that EXISTS in the file: it is searched as an anchor and the block is rejected if absent; it does not control placement (the '-'/' ' lines below it do). Never use it as a comment or a label. Never write unified-diff ranges such as '@@ -1 +1,2 @@'. " +
+	"- Update File: each change block starts with a bare '@@' line, or '@@ <text>' where <text> must be a line that EXISTS in the file: it is searched as an anchor and the block is rejected if absent; it does not control placement (the '-'/' ' lines below it do). Never write unified-diff ranges such as '@@ -1 +1,2 @@'. " +
 	"'*** End of File' as the last line of a block means 'anchor at the end of the file'.\n" +
 	"- context lines must be copied VERBATIM from the file, indentation and trailing spaces included: the patch matches text, it does not paraphrase. Include 3 lines of surrounding context so the anchor is unique.\n" +
 	"- long line? partial anchors on a context or '-' line: '~' prefix, '$' suffix, '*' contains (`~-export const X =`, `$-; //end`, `*-needle`); '+' lines stay literal.\n" +
-	"- hunks apply top-to-bottom, each against the result of the previous one; a later hunk sees earlier edits.\n" +
+	"- hunks apply top-to-bottom, each against the result of the previous one; a later hunk sees earlier edits (including across separate sections for the same path).\n" +
 	"- duplicate anchors are rejected before writing: add unique context, or use '*** End of File' for the last occurrence.\n" +
-	"- a whole-file rewrite is either Delete File now + Add File in a later call, or one Update File whose '-' lines are the entire old content.\n" +
+	"- a whole-file rewrite is either Delete File + Add File in the same call, or one Update File whose '-' lines are the entire old content.\n" +
 	"\n" +
 	"AFTER SUCCESS: do not re-read the files you just edited — the result lists what changed, and verify covers the rest. " +
 	"AFTER FAILURE: never resend the same patch. The error quotes the closest actual text with line numbers; rebuild the context lines from that quote.\n" +
@@ -1431,12 +1433,72 @@ function formatAmbiguousAnchor(filePath: string, pattern: string[], matchLines: 
 	].join("\n");
 }
 
+function leadingWhitespace(text: string): string {
+	const match = /^[ \t]*/.exec(text);
+	return match?.[0] ?? "";
+}
+
+/**
+ * `seekSequence`'s whitespace passes match a hunk even when its indentation differs from the file.
+ * Added lines are literal, so copying them unchanged would silently rewrite the indentation. When a
+ * single indentation delta can be inferred from a matched line, apply it to the added lines (their
+ * relative indentation is kept); otherwise report that the delta could not be inferred.
+ */
+function reindentAddedLines(
+	actualLines: string[],
+	start: number,
+	pattern: PatchPatternLine[],
+	chunk: PatchChunk,
+	newLines: string[],
+): { lines: string[]; adjusted: number; inferred: boolean } {
+	let direction: 1 | -1 | undefined;
+	let delta = "";
+	for (let index = 0; index < pattern.length; index++) {
+		const actual = actualLines[start + index];
+		const expected = pattern[index];
+		// Partial anchors describe a fragment of a long line, not its indentation.
+		if (actual === undefined || expected === undefined || expected.match !== "exact") continue;
+		const actualIndent = leadingWhitespace(actual);
+		const expectedIndent = leadingWhitespace(expected.text);
+		if (actualIndent === expectedIndent) continue;
+		if (actual.slice(actualIndent.length) !== expected.text.slice(expectedIndent.length)) continue;
+		if (actualIndent.startsWith(expectedIndent)) {
+			delta = actualIndent.slice(expectedIndent.length);
+			direction = 1;
+			break;
+		}
+		if (expectedIndent.startsWith(actualIndent)) {
+			delta = expectedIndent.slice(actualIndent.length);
+			direction = -1;
+			break;
+		}
+	}
+	if (direction === undefined) {
+		return { lines: newLines, adjusted: 0, inferred: false };
+	}
+
+	const contextNewIndices = new Set(chunk.contextLineIndices.map(([, newIndex]) => newIndex));
+	let adjusted = 0;
+	const lines = newLines.map((line, index) => {
+		// Context lines are skipped by replacementsAroundContext, and blank lines must stay blank.
+		if (contextNewIndices.has(index) || line === "") return line;
+		if (direction === 1) {
+			adjusted++;
+			return delta + line;
+		}
+		if (!line.startsWith(delta)) return line;
+		adjusted++;
+		return line.slice(delta.length);
+	});
+	return { lines, adjusted, inferred: true };
+}
+
 function replaceChunks(
 	content: string,
 	filePath: string,
 	chunks: PatchChunk[],
 	rejectAmbiguous: boolean,
-): { content: string; fuzz: number; matches: number; firstMatchLine?: number } {
+): { content: string; fuzz: number; matches: number; firstMatchLine?: number; fuzzNotes: string[] } {
 	// Chunks apply SEQUENTIALLY: each chunk is matched against the content produced by the
 	// previous chunk. This makes dependent hunks (-one/+ONE, then -ONE/+ONE-CHAIN) valid and
 	// matches how multi-hunk patches are authored. Endings: inserted lines adopt the file's
@@ -1445,6 +1507,7 @@ function replaceChunks(
 	let fuzz = 0;
 	let ambiguousMatches = 0;
 	let ambiguousLine: number | undefined;
+	const fuzzNotes: string[] = [];
 
 	for (const chunk of chunks) {
 		const source = SourceText.parse(current);
@@ -1505,25 +1568,29 @@ function replaceChunks(
 				}
 			}
 		}
-		// Context lines are kept as they are in the file. An exact context line already equals its
-		// pattern, but a partial context line (`~`/`$`/`*`) must take the matched source text;
-		// otherwise the prefix itself would be written over the real line.
-		const replacementLines = [...newLines];
-		for (const [oldContext, newContext] of chunk.contextLineIndices) {
-			if (oldContext >= pattern.length || newContext >= replacementLines.length) {
-				continue;
+		let replacementLines = [...newLines];
+		if (foundAt.fuzz >= 100) {
+			const reindented = reindentAddedLines(originalLines, foundAt.index, pattern, chunk, newLines);
+			replacementLines = reindented.lines;
+			if (foundAt.fuzz >= 10000) {
+				fuzzNotes.push(`${filePath}: line ${foundAt.index + 1}: matched after normalizing typographic variants`);
+			} else if (reindented.inferred) {
+				fuzzNotes.push(
+					`${filePath}: line ${foundAt.index + 1}: matched ignoring indentation${reindented.adjusted > 0 ? `; ${reindented.adjusted} added line(s) re-indented` : ""}`,
+				);
+			} else {
+				fuzzNotes.push(
+					`${filePath}: line ${foundAt.index + 1}: matched ignoring indentation but the delta could not be inferred (tabs vs spaces?); check the added lines`,
+				);
 			}
-			const actual = originalLines[foundAt.index + oldContext];
-			if (actual !== undefined) {
-				replacementLines[newContext] = actual;
-			}
+		} else if (foundAt.fuzz === 1) {
+			fuzzNotes.push(`${filePath}: line ${foundAt.index + 1}: matched ignoring trailing whitespace`);
 		}
-		// Sequential rewrite of the matched region. Context lines inside the chunk are already
-		// part of `pattern`; a plain span replacement keeps their exact text and endings, and
-		// inserted lines take the file's preferred ending via source.replace.
-		current = source.replace([
-			{ start: foundAt.index, oldLength: pattern.length, newLines: replacementLines },
-		]);
+		// Replace only the non-context segments: context lines keep their exact text and ending,
+		// so a partial anchor or a whitespace-tolerant match never rewrites them.
+		current = source.replace(
+			replacementsAroundContext(foundAt.index, pattern.length, replacementLines, chunk.contextLineIndices),
+		);
 	}
 
 	return {
@@ -1531,89 +1598,265 @@ function replaceChunks(
 		fuzz,
 		matches: Math.max(1, ambiguousMatches),
 		firstMatchLine: ambiguousLine,
+		fuzzNotes,
 	};
 }
 
-async function applySingleHunk(
+type VirtualFileState = {
+	absolutePath: string;
+	displayPath: string;
+	baselineExists: boolean;
+	baselineContent: string | null;
+	content: string | null;
+};
+
+type SimulatedStep = {
+	summary: string;
+	appliedFile: string;
+	fuzz: number;
+	matches: number;
+	firstMatchLine?: number;
+	noOp: boolean;
+	primaryKey: string;
+	fuzzNotes: string[];
+};
+
+/**
+ * The in-memory view of every file a patch touches. Validation writes here, never to disk, so a
+ * second `*** Update File` section for the same path sees the result of the first one and a failed
+ * hunk leaves the real files untouched.
+ */
+class PatchSimulation {
+	private readonly files = new Map<string, VirtualFileState>();
+
+	async get(absolutePath: string, displayPath: string): Promise<VirtualFileState> {
+		const existing = this.files.get(absolutePath);
+		if (existing) return existing;
+
+		let exists = true;
+		let content = "";
+		try {
+			content = await readFile(absolutePath, "utf-8");
+		} catch (error) {
+			if (!hasErrorCode(error, "ENOENT")) throw error;
+			exists = false;
+		}
+		const state: VirtualFileState = {
+			absolutePath,
+			displayPath,
+			baselineExists: exists,
+			baselineContent: exists ? content : null,
+			content: exists ? content : null,
+		};
+		this.files.set(absolutePath, state);
+		return state;
+	}
+
+	commitOrder(): VirtualFileState[] {
+		return [...this.files.values()].sort((left, right) => left.absolutePath.localeCompare(right.absolutePath));
+	}
+}
+
+function failureFor(hunk: ParsedPatch, error: unknown): ApplyPatchFailure {
+	const message = error instanceof Error ? error.message : String(error);
+	const code =
+		error && typeof error === "object" && "code" in error && typeof error.code === "string"
+			? error.code
+			: undefined;
+	return { filePath: hunk.filePath, operation: hunk.type, message, code };
+}
+
+async function simulateHunk(
+	simulation: PatchSimulation,
 	cwd: string,
 	hunk: ParsedPatch,
-	dryRun = false,
-	options: ApplyPatchOptions = {},
-): Promise<{ summary: string; appliedFile: string; fuzz: number; matches: number; firstMatchLine?: number; noOp: boolean }> {
-	const absolutePath = await resolvePatchPath(cwd, hunk.filePath);
-	const absoluteMovePath =
-		hunk.type === "update" && hunk.movePath ? await resolvePatchPath(cwd, hunk.movePath) : undefined;
-	const mutationPaths = absoluteMovePath ? [absolutePath, absoluteMovePath] : [absolutePath];
+	options: ApplyPatchOptions,
+): Promise<SimulatedStep> {
+	const absolutePath = resolvePatchPath(cwd, hunk.filePath);
 
-	const run = async () => {
-		if (hunk.type === "add") {
-			// Guard against silent overwrite: Add File onto an existing path destroys its content.
-			// Must run in dry-run too, so the validation pass rejects the whole patch.
-			let addTargetExists = false;
-			try {
-				await stat(absolutePath);
-				addTargetExists = true;
-			} catch (error) {
-				if (!hasErrorCode(error, "ENOENT")) throw error;
-			}
-			if (addTargetExists) {
+	if (hunk.type === "add") {
+		let state: VirtualFileState;
+		try {
+			state = await simulation.get(absolutePath, hunk.filePath);
+		} catch (error) {
+			// A directory at the target path is an existing target too, not a patch-format error.
+			if (hasErrorCode(error, "EISDIR")) {
 				throw new PatchApplicationError(
 					`Add File target already exists: ${hunk.filePath}. Use Update File to change it, or Delete File first if recreation is intended.`,
-		);
+				);
 			}
-			if (!dryRun) {
-				await mkdir(path.dirname(absolutePath), { recursive: true });
-				await writeFileAtomic(absolutePath, hunk.content);
-			}
-			return { summary: `add: ${hunk.filePath}`, appliedFile: hunk.filePath, fuzz: 0, matches: 1, noOp: false };
+			throw error;
 		}
-
-		if (hunk.type === "delete") {
-			await stat(absolutePath);
-			if (!dryRun) {
-				await rm(absolutePath);
-			}
-			return { summary: `delete: ${hunk.filePath}`, appliedFile: hunk.filePath, fuzz: 0, matches: 1, noOp: false };
+		if (state.content !== null) {
+			throw new PatchApplicationError(
+				`Add File target already exists: ${hunk.filePath}. Use Update File to change it, or Delete File first if recreation is intended.`,
+			);
 		}
-
-		const currentContent = await readFile(absolutePath, "utf-8");
-		const chunkResult =
-			hunk.chunks.length === 0
-				? { content: currentContent, fuzz: 0, matches: 1, firstMatchLine: undefined }
-				: replaceChunks(currentContent, hunk.filePath, hunk.chunks, options.rejectAmbiguous ?? true);
-		const nextContent = chunkResult.content;
-
-		if (hunk.movePath && absoluteMovePath) {
-			if (!dryRun) {
-				await mkdir(path.dirname(absoluteMovePath), { recursive: true });
-				await writeFileAtomic(absoluteMovePath, nextContent);
-				if (absoluteMovePath !== absolutePath) {
-					await rm(absolutePath);
-				}
-			}
-			return {
-				summary: `move: ${hunk.filePath} -> ${hunk.movePath}`,
-				appliedFile: hunk.movePath,
-				fuzz: chunkResult.fuzz,
-				matches: Math.max(1, chunkResult.matches),
-				firstMatchLine: chunkResult.firstMatchLine,
-				noOp: nextContent === currentContent,
-			};
-		}
-
-		if (!dryRun) {
-			await writeFileAtomic(absolutePath, nextContent);
-		}
+		state.content = hunk.content;
 		return {
-			summary: `update: ${hunk.filePath}`,
+			summary: `add: ${hunk.filePath}`,
 			appliedFile: hunk.filePath,
+			fuzz: 0,
+			matches: 1,
+			noOp: false,
+			primaryKey: absolutePath,
+			fuzzNotes: [],
+		};
+	}
+
+	if (hunk.type === "delete") {
+		const state = await simulation.get(absolutePath, hunk.filePath);
+		if (state.content === null) {
+			throw new PatchApplicationError(`Failed to delete ${hunk.filePath}: file does not exist.`);
+		}
+		state.content = null;
+		return {
+			summary: `delete: ${hunk.filePath}`,
+			appliedFile: hunk.filePath,
+			fuzz: 0,
+			matches: 1,
+			noOp: false,
+			primaryKey: absolutePath,
+			fuzzNotes: [],
+		};
+	}
+
+	const state = await simulation.get(absolutePath, hunk.filePath);
+	if (state.content === null) {
+		throw new PatchApplicationError(`Failed to read file to update ${hunk.filePath}: file does not exist.`);
+	}
+	const currentContent = state.content;
+	const chunkResult =
+		hunk.chunks.length === 0
+			? { content: currentContent, fuzz: 0, matches: 1, firstMatchLine: undefined, fuzzNotes: [] }
+			: replaceChunks(currentContent, hunk.filePath, hunk.chunks, options.rejectAmbiguous ?? true);
+	const nextContent = chunkResult.content;
+
+	if (hunk.movePath) {
+		const moveAbsolutePath = resolvePatchPath(cwd, hunk.movePath);
+		const moveState = await simulation.get(moveAbsolutePath, hunk.movePath);
+		state.content = null;
+		moveState.content = nextContent;
+		return {
+			summary: `move: ${hunk.filePath} -> ${hunk.movePath}`,
+			appliedFile: hunk.movePath,
 			fuzz: chunkResult.fuzz,
 			matches: Math.max(1, chunkResult.matches),
 			firstMatchLine: chunkResult.firstMatchLine,
 			noOp: nextContent === currentContent,
+			primaryKey: moveAbsolutePath,
+			fuzzNotes: chunkResult.fuzzNotes,
 		};
+	}
+
+	state.content = nextContent;
+	return {
+		summary: `update: ${hunk.filePath}`,
+		appliedFile: hunk.filePath,
+		fuzz: chunkResult.fuzz,
+		matches: Math.max(1, chunkResult.matches),
+		firstMatchLine: chunkResult.firstMatchLine,
+		noOp: nextContent === currentContent,
+		primaryKey: absolutePath,
+		fuzzNotes: chunkResult.fuzzNotes,
 	};
-	return withPatchFileMutationQueues(mutationPaths, run);
+}
+
+async function commitSimulation(
+	simulation: PatchSimulation,
+): Promise<{ committed: Set<string>; failures: ApplyPatchFailure[] }> {
+	const failures: ApplyPatchFailure[] = [];
+	const committed = new Set<string>();
+	const files = simulation.commitOrder();
+	const canonicalPaths = [...new Set(await Promise.all(files.map((file) => canonicalMutationPath(file.absolutePath))))].sort(
+		(left, right) => left.localeCompare(right),
+	);
+
+	const commitLocked = async (): Promise<{ committed: Set<string>; failures: ApplyPatchFailure[] }> => {
+		// Refuse the commit if any input changed after the simulation read it: the validated result
+		// would no longer describe the file. Every path is checked before the first write. The
+		// per-file mutation queues are held across this check, so two patches racing on the same
+		// file serialize and the loser sees the winner's content instead of overwriting it.
+		for (const file of files) {
+			if (file.content === file.baselineContent) {
+				// No-op for this path; it is still reported through the step's noOp flag.
+				continue;
+			}
+			let exists = true;
+			let content = "";
+			try {
+				content = await readFile(file.absolutePath, "utf-8");
+			} catch (error) {
+				if (hasErrorCode(error, "ENOENT")) {
+					exists = false;
+				} else {
+					throw error;
+				}
+			}
+			if (exists !== file.baselineExists || content !== (file.baselineContent ?? "")) {
+				failures.push({
+					filePath: file.displayPath,
+					operation: "update",
+					message: `File changed on disk while the patch was being prepared: ${file.absolutePath}. Nothing was written; re-read the file and rebuild the patch.`,
+				});
+			}
+		}
+		if (failures.length > 0) return { committed, failures };
+
+		const changed = files.filter((file) => file.content !== file.baselineContent);
+		// Write all new content before removing anything: a failed write then leaves move/delete
+		// sources intact instead of destroying them first.
+		for (const file of changed) {
+			if (file.content === null) continue;
+			try {
+				await mkdir(path.dirname(file.absolutePath), { recursive: true });
+				await writeFileAtomic(file.absolutePath, file.content);
+				committed.add(file.absolutePath);
+			} catch (error) {
+				failures.push({
+					filePath: file.displayPath,
+					operation: "update",
+					message: error instanceof Error ? error.message : String(error),
+					code:
+						error && typeof error === "object" && "code" in error && typeof error.code === "string"
+							? error.code
+							: undefined,
+				});
+				// Stop at the first commit failure so the report names the file that stopped the write.
+				return { committed, failures };
+			}
+		}
+
+		for (const file of changed) {
+			if (file.content !== null) continue;
+			try {
+				await rm(file.absolutePath, { force: true });
+				committed.add(file.absolutePath);
+			} catch (error) {
+				failures.push({
+					filePath: file.displayPath,
+					operation: "delete",
+					message: error instanceof Error ? error.message : String(error),
+					code:
+						error && typeof error === "object" && "code" in error && typeof error.code === "string"
+							? error.code
+							: undefined,
+				});
+				break;
+			}
+		}
+		return { committed, failures };
+	};
+
+	const runQueued = (index: number): Promise<{ committed: Set<string>; failures: ApplyPatchFailure[] }> => {
+		const filePath = canonicalPaths[index];
+		if (filePath === undefined) {
+			return commitLocked();
+		}
+		return withFileMutationQueue(filePath, () => runQueued(index + 1));
+	};
+
+	return runQueued(0);
 }
 
 export async function applyPatchDetailed(
@@ -1631,74 +1874,76 @@ async function applyParsedPatchDetailed(
 	onProgress?: ApplyPatchProgressCallback,
 	options: ApplyPatchOptions = {},
 ): Promise<ApplyPatchResult> {
-	const summaries: string[] = [];
-	const appliedFiles: string[] = [];
 	const failures: ApplyPatchFailure[] = [];
 	let fuzz = 0;
 	const noOps: string[] = [];
 	const warnings: string[] = [];
+	const fuzzNotes: string[] = [];
+	const steps: SimulatedStep[] = [];
+	const simulation = new PatchSimulation();
 
-	// Validation pass: ensure every hunk applies before mutating anything (all-or-nothing).
-	const validationFailures: ApplyPatchFailure[] = [];
+	// Validation is cumulative: every hunk is applied to an in-memory copy, so a second
+	// `*** Update File` section for the same path sees the result of the first one. Nothing is
+	// written until every hunk has been validated against that virtual state.
 	for (const hunk of hunks) {
 		try {
-			await applySingleHunk(cwd, hunk, true, options);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			const code =
-				error && typeof error === "object" && "code" in error && typeof error.code === "string"
-					? error.code
-					: undefined;
-			validationFailures.push({ filePath: hunk.filePath, operation: hunk.type, message, code });
-		}
-	}
-	if (validationFailures.length > 0) {
-		const result: ApplyPatchResult = {
-			summaries,
-			appliedFiles,
-			failures: validationFailures,
-			hasPartialSuccess: false,
-			recoveryInstructions: { mustReadFiles: [], mustNotReadFiles: [], failedFiles: [], warnings: [], noOps: [] },
-			details: { fuzz: 0, warnings: [], noOps: [] },
-		};
-		result.recoveryInstructions = createRecoveryInstructions(result);
-		return result;
-	}
-
-	for (const hunk of hunks) {
-		try {
-			const { summary, appliedFile, fuzz: hunkFuzz, matches, firstMatchLine, noOp } = await applySingleHunk(cwd, hunk, false, options);
-			summaries.push(summary);
-			appliedFiles.push(appliedFile);
-			fuzz += hunkFuzz;
-			if (noOp) {
-				noOps.push(appliedFile);
+			const step = await simulateHunk(simulation, cwd, hunk, options);
+			steps.push(step);
+			fuzz += step.fuzz;
+			fuzzNotes.push(...step.fuzzNotes);
+			if (step.noOp) {
+				noOps.push(step.appliedFile);
 			}
-			if (matches > 1) {
-				warnings.push(`${hunk.filePath}: pattern matched ${matches} places, applied at the first (line ${firstMatchLine ?? "?"}). Include more surrounding lines to disambiguate.`);
+			if (step.matches > 1) {
+				warnings.push(
+					`${hunk.filePath}: pattern matched ${step.matches} places, applied at the first (line ${step.firstMatchLine ?? "?"}). Include more surrounding lines to disambiguate.`,
+				);
 			}
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			const code =
-				error && typeof error === "object" && "code" in error && typeof error.code === "string"
-					? error.code
-					: undefined;
-			failures.push({ filePath: hunk.filePath, operation: hunk.type, message, code });
+			failures.push(failureFor(hunk, error));
 		}
 		await notifyApplyPatchProgress(onProgress, {
-			applied: appliedFiles.length,
+			applied: steps.length,
 			failed: failures.length,
 			total: hunks.length,
 		});
 	}
 
+	if (failures.length > 0) {
+		const result: ApplyPatchResult = {
+			summaries: [],
+			appliedFiles: [],
+			failures,
+			hasPartialSuccess: false,
+			recoveryInstructions: { mustReadFiles: [], mustNotReadFiles: [], failedFiles: [], warnings: [], noOps: [] },
+			details: { fuzz: 0, warnings: [], noOps: [], fuzzNotes: [] },
+		};
+		result.recoveryInstructions = createRecoveryInstructions(result);
+		return result;
+	}
+
+	const commit = await commitSimulation(simulation);
+	if (commit.failures.length > 0) {
+		const committedSteps = steps.filter((step) => commit.committed.has(step.primaryKey));
+		const result: ApplyPatchResult = {
+			summaries: committedSteps.map((step) => step.summary),
+			appliedFiles: committedSteps.map((step) => step.appliedFile),
+			failures: commit.failures,
+			hasPartialSuccess: commit.committed.size > 0,
+			recoveryInstructions: { mustReadFiles: [], mustNotReadFiles: [], failedFiles: [], warnings: [], noOps: [] },
+			details: { fuzz, warnings, noOps, fuzzNotes },
+		};
+		result.recoveryInstructions = createRecoveryInstructions(result);
+		return result;
+	}
+
 	const result: ApplyPatchResult = {
-		summaries,
-		appliedFiles,
+		summaries: steps.map((step) => step.summary),
+		appliedFiles: steps.map((step) => step.appliedFile),
 		failures,
-		hasPartialSuccess: appliedFiles.length > 0 && failures.length > 0,
+		hasPartialSuccess: false,
 		recoveryInstructions: { mustReadFiles: [], mustNotReadFiles: [], failedFiles: [], warnings: [], noOps: [] },
-		details: { fuzz, warnings, noOps },
+		details: { fuzz, warnings, noOps, fuzzNotes },
 	};
 	result.recoveryInstructions = createRecoveryInstructions(result);
 	return result;
@@ -1728,39 +1973,11 @@ function createRecoveryInstructions(
 }
 
 export async function applyPatch(cwd: string, patchText: string, options?: ApplyPatchOptions): Promise<string[]> {
-	const hunks = parseNonEmptyPatch(patchText);
-
-	const summaries: string[] = [];
-	const appliedFiles: string[] = [];
-	for (const hunk of hunks) {
-		try {
-			const { summary, appliedFile } = await applySingleHunk(cwd, hunk, false, options);
-			summaries.push(summary);
-			appliedFiles.push(appliedFile);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			const code =
-				error && typeof error === "object" && "code" in error && typeof error.code === "string"
-					? error.code
-					: undefined;
-			const failure = { filePath: hunk.filePath, operation: hunk.type, message, code } satisfies ApplyPatchFailure;
-			const result: ApplyPatchResult = {
-				summaries,
-				appliedFiles,
-				failures: [failure],
-				hasPartialSuccess: appliedFiles.length > 0,
-				recoveryInstructions: createRecoveryInstructions({
-					appliedFiles,
-					failures: [failure],
-					details: { fuzz: 0, warnings: [], noOps: [] },
-				}),
-				details: { fuzz: 0, warnings: [], noOps: [] },
-			};
-			throw new ApplyPatchError(message, result);
-		}
+	const result = await applyParsedPatchDetailed(cwd, parseNonEmptyPatch(patchText), undefined, options);
+	if (result.failures.length > 0) {
+		throw new ApplyPatchError(result.failures[0]?.message ?? "apply_patch failed", result);
 	}
-
-	return summaries;
+	return result.summaries;
 }
 
 async function createPendingPatchUpdate(
@@ -1932,21 +2149,6 @@ async function canonicalMutationPath(filePath: string): Promise<string> {
 	}
 }
 
-async function withPatchFileMutationQueues<T>(filePaths: string[], operation: () => Promise<T>): Promise<T> {
-	const canonicalPaths = await Promise.all(filePaths.map(canonicalMutationPath));
-	const sortedPaths = [...new Set(canonicalPaths)].sort((left, right) => left.localeCompare(right));
-
-	const runQueued = (index: number): Promise<T> => {
-		const filePath = sortedPaths[index];
-		if (filePath === undefined) {
-			return operation();
-		}
-		return withFileMutationQueue(filePath, () => runQueued(index + 1));
-	};
-
-	return runQueued(0);
-}
-
 /**
  * Enforce the configured toolset on the live session and return it.
  * Runs on session start, model switch, before every agent run, and from the `/apply-patch` command.
@@ -2075,6 +2277,7 @@ export function createApplyPatchTool(): ApplyPatchToolDefinition {
 			}
 
 			const postLines = [
+				...result.details.fuzzNotes,
 				...result.recoveryInstructions.warnings,
 				...(result.recoveryInstructions.noOps.length > 0
 					? [`No-op for: ${result.recoveryInstructions.noOps.join(", ")} (content was already identical).`]
@@ -2188,6 +2391,7 @@ export function createApplyPatchTool(): ApplyPatchToolDefinition {
 			// are invisible elsewhere in the TUI are repeated here.
 			const warningLines = patchResult?.recoveryInstructions.warnings ?? [];
 			const mutedLines = [
+				...(patchResult?.details.fuzzNotes ?? []),
 				...(patchResult && patchResult.recoveryInstructions.noOps.length > 0
 					? [
 							`No-op for: ${patchResult.recoveryInstructions.noOps.join(", ")} (content was already identical).`,

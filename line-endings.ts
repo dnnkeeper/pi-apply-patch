@@ -53,9 +53,14 @@ export class SourceText {
 	private constructor(
 		private readonly lines: readonly SourceLine[],
 		private readonly preferredEnding: LineEnding,
+		private readonly bom: boolean,
 	) {}
 
-	static parse(content: string): SourceText {
+	static parse(source: string): SourceText {
+		// A UTF-8 BOM is not part of the first line: matching it would make a hunk that quotes
+		// `first` fail on `\uFEFFfirst`, and replacing line 1 would silently drop the BOM.
+		const bom = source.startsWith("\uFEFF");
+		const content = bom ? source.slice(1) : source;
 		const lines: SourceLine[] = [];
 		let preferredEnding: LineEnding | undefined;
 		let lineStart = 0;
@@ -69,7 +74,7 @@ export class SourceText {
 			lineStart = cursor + 1;
 		}
 		if (lineStart < content.length) lines.push({ text: content.slice(lineStart), ending: undefined });
-		return new SourceText(lines, preferredEnding ?? "\n");
+		return new SourceText(lines, preferredEnding ?? "\n", bom);
 	}
 
 	get texts(): string[] {
@@ -85,6 +90,7 @@ export class SourceText {
 			sourceIndex = start + oldLength;
 		}
 		next.push(...this.lines.slice(sourceIndex));
-		return next.map((line) => line.text + (line.ending ?? this.preferredEnding)).join("");
+		const text = next.map((line) => line.text + (line.ending ?? this.preferredEnding)).join("");
+		return this.bom ? `\uFEFF${text}` : text;
 	}
 }

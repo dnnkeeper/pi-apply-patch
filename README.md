@@ -113,10 +113,14 @@ arrays, so this is the common real-world failure, and silence would be a lie.
 ### What happens on failure
 
 - **Failures are real errors.** A rejected or partially applied patch returns the tool result with `isError: true`, so codemode scripts and other callers see a rejected promise instead of a success string containing "failed".
+- **Validation is cumulative and writes nothing.** Every hunk is applied to an in-memory copy of the files first, in patch order. A second `*** Update File` section for the same path sees the result of the first one, and is validated against it. Only when every hunk applies is anything written. This makes `Delete File` + `Add File` in one call a valid whole-file rewrite.
 - **Nothing is written when a hunk does not match.** On a context mismatch the tool reports the closest matching window (1-based line number, matched/total lines, match percent), shows only the differing expected/actual line pairs, and gives explicit accept/decline guidance.
-- **No silent overwrite.** `Add File` onto an existing path is rejected together with the whole patch; use `Update File`, or `Delete File` first.
+- **Concurrent changes abort the commit.** Before the first write, every touched file is re-read; if it no longer matches what validation saw, the whole patch is refused with "File changed on disk while the patch was being prepared" and nothing is written.
+- **No silent overwrite.** `Add File` onto a path that still exists is rejected together with the whole patch; use `Update File`, or `Delete File` first (in this call or an earlier one).
 - **Ambiguity is rejected.** By default, a chunk whose context lines match several places fails the whole patch before anything is written, and the error lists the duplicate line numbers. Set `ambiguous: "first"` to restore legacy behaviour: apply at the first match and emit a warning.
 - **No-ops are reported.** A hunk that leaves the file byte-identical is reported as a no-op instead of a silent success.
+- **Fuzzy matches are reported.** A hunk that only matched after ignoring trailing whitespace, indentation, or typographic variants returns a `FUZZ` note naming the file and line. When indentation differs and a delta can be inferred, added lines are re-indented to the file; otherwise the note warns that the delta could not be inferred. Context lines are never rewritten.
+- **The UTF-8 BOM is preserved**, including when the first line itself is edited.
 - **Atomic writes.** Files are written through a temp file plus rename, serialized per path, with a retry for the Windows `EPERM` case.
 
 ### TUI output
@@ -168,18 +172,19 @@ patch is constrained by the Codex Lark grammar; everyone else gets the plain fun
 
 ```sh
 node lab/verify.test.mjs        # verify.ts: scopes, globs, needles, verdict formatting — 30 checks, no SDK
-node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold - 26 checks
-node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating - 11 checks
-node lab/partial-anchors.test.mjs # prefix/suffix/contains anchors, partial context, ambiguity, CRLF - 22 checks
-node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging - 26 checks
+node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold — 26 checks
+node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating — 11 checks
+node lab/partial-anchors.test.mjs # prefix/suffix/contains anchors, partial context, ambiguity, CRLF — 22 checks
+node lab/atomicity.test.mjs     # cumulative validation, BOM, fuzz re-indent, no partial writes — see the file
+node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging — 26 checks
 node lab/preview.test.mjs       # preview bounds: hunked diff, large add/delete caps, long lines — 16 checks
 node lab/render.test.mjs        # TUI renderer: diff colours, collapse/expand, failures, CRLF — 35 checks
-node lab/e2e-jiti.test.mjs      # index.ts through jiti: real patch + verify round-trip — 14 checks
+node lab/e2e-jiti.test.mjs      # index.ts through jiti: real patch + verify round-trip — 18 checks
 ```
 
 The first two suites are the guard against a lying prompt: `description.test.mjs` extracts the example
 out of the tool description, applies it to a matching fixture, and asserts each prose rule the
-description states; `claims.test.mjs` does the same for behavioural claims in this README (the two
+description states; `claims.test.mjs` does the same for behavioural claims in this README (the
 whole-file rewrite routes, what `@@ <text>` really does, `verify` being skipped on a failed patch). The
 SDK-dependent suites load `index.ts` through `jiti` exactly as Pi does, so they need `diff`, `typebox` and
 the Pi packages resolvable from the extension folder. The older `lab/run*.mjs` scripts run against a

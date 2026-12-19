@@ -11,11 +11,12 @@ const check = (n, ok, x = "") => { pass += ok ? 1 : 0; fail += ok ? 0 : 1; conso
 const P = (b) => `*** Begin Patch\n${b}\n*** End Patch`;
 await rm(ROOT, { recursive: true, force: true }); await mkdir(ROOT, { recursive: true });
 
-// Claim: "Delete File now + Add File in a later call" is the whole-file rewrite route.
+// Claim: Delete File + Add File in one call composes, because the patch is applied to an in-memory copy.
 await writeFile(path.join(ROOT, "w.txt"), "old body\n");
 const sameCall = await applyPatchDetailed(ROOT, P("*** Delete File: w.txt\n*** Add File: w.txt\n+new body"));
-check("delete+add in ONE call is rejected (all-or-nothing dry run)", sameCall.failures.length === 1, JSON.stringify(sameCall.failures));
-check("nothing was written by the rejected patch", (await readFile(path.join(ROOT, "w.txt"), "utf-8")) === "old body\n");
+check("delete+add in ONE call composes", sameCall.failures.length === 0, JSON.stringify(sameCall.failures));
+check("content replaced in one call", (await readFile(path.join(ROOT, "w.txt"), "utf-8")) === "new body\n");
+await writeFile(path.join(ROOT, "w.txt"), "old body\n");
 await applyPatchDetailed(ROOT, P("*** Delete File: w.txt"));
 const second = await applyPatchDetailed(ROOT, P("*** Add File: w.txt\n+new body"));
 check("delete then add in a LATER call works", second.failures.length === 0, JSON.stringify(second.failures));
