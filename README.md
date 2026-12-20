@@ -283,10 +283,13 @@ inside the extension folder, then `/reload` in Pi.
 
 ## Files
 
-- `index.ts` — tool definition, patch parsing, application, toolset command and config.
-- `line-endings.ts` — line-ending helpers.
+- `index.ts` — tool definition, cumulative apply engine, toolset command and config.
+- `parse.ts` — Codex-format patch parser (hunks, partial anchors, move/delete headers).
+- `render.ts` — diff previews, TUI rendering and the in-flight call summary.
+- `verify.ts` — post-write assertions (`verify`).
+- `line-endings.ts` — line-ending/BOM helpers.
 - `write-file-atomic.ts` — atomic file writes.
-- `lab/` — ad-hoc patch-application test scripts.
+- `lab/` — regression suites and ad-hoc patch scripts.
 - `LICENSE` — license text.
 
 `node_modules/` and editor backups (`*.bak`) are intentionally not committed.
