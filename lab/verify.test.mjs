@@ -117,6 +117,14 @@ const deletedByPatch = path.join(ROOT, "gone.md");
 	check("mixed checks report only the failure", result.failures.length === 1 && result.checks === 2, JSON.stringify(result.failures));
 }
 
+// 10. binary/unreadable files in scope are reported instead of silently skipped.
+{
+	const result = await runVerifications(ROOT, normalizeVerifyChecks([{ path: "project", mustNotContain: ["needle"] }]) ?? [], []);
+	check("skipped files are counted", result.skippedFiles === 1, String(result.skippedFiles));
+	check("skipped files produce a warning", result.warnings.some((warning) => /not scanned/.test(warning)), JSON.stringify(result.warnings));
+	check("the warning is shown on the verdict", formatVerification(result).some((line) => /not scanned/.test(line)), formatVerification(result).join(" | "));
+}
+
 await rm(ROOT, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

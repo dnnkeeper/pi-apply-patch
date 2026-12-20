@@ -81,6 +81,17 @@ const mixed = await applyPatchDetailed(ROOT, P("*** Update File: mixed.txt\n@@\n
 check("mixed-ending edit applies", mixed.failures.length === 0, JSON.stringify(mixed.failures));
 check("context line keeps its LF ending", (await read("mixed.txt")) === "a\r\nctx\nC\r\n", JSON.stringify(await read("mixed.txt")));
 
+// 6b. A file without a final newline keeps that property through edits and appends.
+await writeFile(path.join(ROOT, "nonl.txt"), "one\ntwo");
+const nonl = await applyPatchDetailed(ROOT, P("*** Update File: nonl.txt\n@@\n-one\n+ONE\n two"));
+check("edit without final newline applies", nonl.failures.length === 0, JSON.stringify(nonl.failures));
+check("final newline was not added", (await read("nonl.txt")) === "ONE\ntwo", JSON.stringify(await read("nonl.txt")));
+
+await writeFile(path.join(ROOT, "nonl-append.txt"), "one\ntwo");
+const nonlAppend = await applyPatchDetailed(ROOT, P("*** Update File: nonl-append.txt\n@@\n one\n two\n+three"));
+check("append without final newline applies", nonlAppend.failures.length === 0, JSON.stringify(nonlAppend.failures));
+check("appended file still has no final newline", (await read("nonl-append.txt")) === "one\ntwo\nthree", JSON.stringify(await read("nonl-append.txt")));
+
 // 7. A no-op update writes nothing and is reported.
 await writeFile(path.join(ROOT, "noop.txt"), "same\n");
 const noop = await applyPatchDetailed(ROOT, P("*** Update File: noop.txt\n@@\n-same\n+same"));
@@ -98,13 +109,21 @@ try {
 check("legacy applyPatch throws ApplyPatchError", threw);
 check("legacy applyPatch wrote nothing", (await read("legacy.txt")) === "x\n");
 
-// 9. Move to: overwrite semantics are kept, and a move to a new path works.
+// 9. Move to: an existing destination is rejected unless it was deleted in the same patch.
 await writeFile(path.join(ROOT, "move-src.txt"), "moved body\n");
 await writeFile(path.join(ROOT, "move-dst.txt"), "old destination\n");
 const move = await applyPatchDetailed(ROOT, P("*** Update File: move-src.txt\n*** Move to: move-dst.txt"));
-check("move applies", move.failures.length === 0, JSON.stringify(move.failures));
-check("move overwrites the destination (documented behaviour)", (await read("move-dst.txt")) === "moved body\n");
-check("move removes the source", await readFile(path.join(ROOT, "move-src.txt")).then(() => false, () => true));
+check("move onto an existing path is rejected", move.failures.length === 1 && /already exists/.test(move.failures[0].message), JSON.stringify(move.failures));
+check("the destination is untouched", (await read("move-dst.txt")) === "old destination\n");
+check("the source is untouched", (await read("move-src.txt")) === "moved body\n");
+
+const moveAfterDelete = await applyPatchDetailed(
+	ROOT,
+	P("*** Delete File: move-dst.txt\n*** Update File: move-src.txt\n*** Move to: move-dst.txt"),
+);
+check("delete+move in one patch applies", moveAfterDelete.failures.length === 0, JSON.stringify(moveAfterDelete.failures));
+check("the moved content is written", (await read("move-dst.txt")) === "moved body\n");
+check("the move removes the source", await readFile(path.join(ROOT, "move-src.txt")).then(() => false, () => true));
 
 await writeFile(path.join(ROOT, "move-src2.txt"), "new file body\n");
 const moveNew = await applyPatchDetailed(ROOT, P("*** Update File: move-src2.txt\n*** Move to: nested/new/move-dst2.txt"));

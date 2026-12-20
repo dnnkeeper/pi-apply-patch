@@ -90,9 +90,10 @@ the same round-trip (`verify.ts`):
 | `path` | Scope: a file, a directory (recursive), or a glob (`**` spans directories, `*`/`?` stay inside one segment). Omitting it checks only the files this patch wrote. |
 | `mustContain` | Each substring must appear at least once in the scope. A bare string is accepted for one needle. |
 | `mustNotContain` | Each substring must appear nowhere in the scope. A bare string is accepted for one needle. |
-Limits (silently applied, never a failure): 20 checks, 20 needles per check, 200 chars per needle, 2000
-files scanned, 2 MB per file, binary files skipped. Needles are case-sensitive literal substrings per
-line — no regex, no shell, nothing to escape.
+Limits (applied without failing the patch): 20 checks, 20 needles per check, 200 chars per needle, 2000
+files scanned, 2 MB per file, binary files skipped. Skipped files are reported in a `note:` line instead
+of being silently treated as clean. Needles are case-sensitive literal substrings per line — no regex,
+no shell, nothing to escape.
 
 The verdict is one machine-stable line:
 
@@ -116,7 +117,8 @@ arrays, so this is the common real-world failure, and silence would be a lie.
 - **Validation is cumulative and writes nothing.** Every hunk is applied to an in-memory copy of the files first, in patch order. A second `*** Update File` section for the same path sees the result of the first one, and is validated against it. Only when every hunk applies is anything written. This makes `Delete File` + `Add File` in one call a valid whole-file rewrite.
 - **Nothing is written when a hunk does not match.** On a context mismatch the tool reports the closest matching window (1-based line number, matched/total lines, match percent), shows only the differing expected/actual line pairs, and gives explicit accept/decline guidance.
 - **Concurrent changes abort the commit.** Before the first write, every touched file is re-read; if it no longer matches what validation saw, the whole patch is refused with "File changed on disk while the patch was being prepared" and nothing is written.
-- **No silent overwrite.** `Add File` onto a path that still exists is rejected together with the whole patch; use `Update File`, or `Delete File` first (in this call or an earlier one).
+- **No silent overwrite.** `Add File` onto a path that still exists is rejected together with the whole patch; use `Update File`, or `Delete File` first (in this call or an earlier one). The same guard applies to `*** Move to:`: an existing destination is rejected unless it was deleted earlier in the same patch.
+- **A missing final newline stays missing.** Editing a file that does not end with an EOL does not add one, so the edit does not produce a spurious EOF diff.
 - **Ambiguity is rejected.** By default, a chunk whose context lines match several places fails the whole patch before anything is written, and the error lists the duplicate line numbers. Set `ambiguous: "first"` to restore legacy behaviour: apply at the first match and emit a warning.
 - **No-ops are reported.** A hunk that leaves the file byte-identical is reported as a no-op instead of a silent success.
 - **Fuzzy matches are reported.** A hunk that only matched after ignoring trailing whitespace, indentation, or typographic variants returns a `FUZZ` note naming the file and line. When indentation differs and a delta can be inferred, added lines are re-indented to the file; otherwise the note warns that the delta could not be inferred. Context lines are never rewritten.
@@ -171,16 +173,21 @@ patch is constrained by the Codex Lark grammar; everyone else gets the plain fun
 ## Tests
 
 ```sh
-node lab/verify.test.mjs        # verify.ts: scopes, globs, needles, verdict formatting — 30 checks, no SDK
+npm test                        # runs every suite below in a fresh process (lab/run-all.mjs)
+npm run typecheck               # tsc --noEmit
+
+node lab/verify.test.mjs        # verify.ts: scopes, globs, needles, skipped-file notes — 33 checks, no SDK
 node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold — 26 checks
 node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating — 11 checks
 node lab/partial-anchors.test.mjs # prefix/suffix/contains anchors, partial context, ambiguity, CRLF — 22 checks
-node lab/atomicity.test.mjs     # cumulative validation, BOM, fuzz re-indent, no partial writes — see the file
+node lab/atomicity.test.mjs     # cumulative validation, BOM, fuzz re-indent, no partial writes — 43 checks
 node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging — 26 checks
-node lab/preview.test.mjs       # preview bounds: hunked diff, large add/delete caps, long lines — 16 checks
+node lab/preview.test.mjs       # preview bounds, composition, moves: hunked diff, caps, long lines — 20 checks
 node lab/render.test.mjs        # TUI renderer: diff colours, collapse/expand, failures, CRLF — 35 checks
 node lab/e2e-jiti.test.mjs      # index.ts through jiti: real patch + verify round-trip — 18 checks
 ```
+
+CI runs `npm ci`, `npm run typecheck` and `npm test` on Ubuntu and Windows (`.github/workflows/test.yml`).
 
 The first two suites are the guard against a lying prompt: `description.test.mjs` extracts the example
 out of the tool description, applies it to a matching fixture, and asserts each prose rule the

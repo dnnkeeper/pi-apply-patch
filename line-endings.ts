@@ -54,6 +54,7 @@ export class SourceText {
 		private readonly lines: readonly SourceLine[],
 		private readonly preferredEnding: LineEnding,
 		private readonly bom: boolean,
+		private readonly finalNewline: boolean,
 	) {}
 
 	static parse(source: string): SourceText {
@@ -61,6 +62,7 @@ export class SourceText {
 		// `first` fail on `\uFEFFfirst`, and replacing line 1 would silently drop the BOM.
 		const bom = source.startsWith("\uFEFF");
 		const content = bom ? source.slice(1) : source;
+		const finalNewline = content.length === 0 || content.endsWith("\n") || content.endsWith("\r");
 		const lines: SourceLine[] = [];
 		let preferredEnding: LineEnding | undefined;
 		let lineStart = 0;
@@ -74,7 +76,7 @@ export class SourceText {
 			lineStart = cursor + 1;
 		}
 		if (lineStart < content.length) lines.push({ text: content.slice(lineStart), ending: undefined });
-		return new SourceText(lines, preferredEnding ?? "\n", bom);
+		return new SourceText(lines, preferredEnding ?? "\n", bom, finalNewline);
 	}
 
 	get texts(): string[] {
@@ -90,7 +92,12 @@ export class SourceText {
 			sourceIndex = start + oldLength;
 		}
 		next.push(...this.lines.slice(sourceIndex));
-		const text = next.map((line) => line.text + (line.ending ?? this.preferredEnding)).join("");
+		let text = next.map((line) => line.text + (line.ending ?? this.preferredEnding)).join("");
+		// A file without a final newline keeps that property: appending one on every edit would
+		// show up as a spurious change at EOF (and \ No newline at end of file noise in git).
+		if (!this.finalNewline && text.endsWith(this.preferredEnding)) {
+			text = text.slice(0, -this.preferredEnding.length);
+		}
 		return this.bom ? `\uFEFF${text}` : text;
 	}
 }

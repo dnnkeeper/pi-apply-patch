@@ -108,6 +108,32 @@ await writeFile(path.join(ROOT, "big.txt"), `${big.join("\n")}\n`);
 	check("long line keeps the diff sign and number", /^[-+ ]\s*\d+ /.test(first), JSON.stringify(first));
 }
 
+// 6. Two Update File sections for one path preview one combined diff.
+{
+	await writeFile(path.join(ROOT, "combo.txt"), "a\nb\n");
+	const result = await execute(
+		"*** Begin Patch\n*** Update File: combo.txt\n@@\n-a\n+A\n*** Update File: combo.txt\n@@\n-A\n+B\n*** End Patch",
+	);
+	const preview = previewOf(result);
+	check(
+		"composition: one entry per file",
+		result.details?.preview?.files?.length === 1,
+		JSON.stringify(result.details?.preview?.files?.length),
+	);
+	check("composition: the preview shows the final state", preview?.diff.includes("-1 a") && preview?.diff.includes("+1 B"), preview?.diff);
+}
+
+// 7. A move keeps its destination metadata in the preview.
+{
+	await writeFile(path.join(ROOT, "mv-src.txt"), "old body\n");
+	const result = await execute(
+		"*** Begin Patch\n*** Update File: mv-src.txt\n*** Move to: mv-dst.txt\n@@\n-old body\n+new body\n*** End Patch",
+	);
+	const preview = previewOf(result);
+	check("move: destination metadata is kept", preview?.movePath === "mv-dst.txt", JSON.stringify(preview));
+	check("move: the content diff is shown", preview?.diff.includes("new body"), preview?.diff);
+}
+
 await rm(ROOT, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

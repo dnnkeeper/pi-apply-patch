@@ -12,6 +12,13 @@
       "./index.ts"
     ]
   },
+  "scripts": {
+    "test": "node lab/run-all.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "*",

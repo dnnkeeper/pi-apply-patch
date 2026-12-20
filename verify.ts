@@ -30,6 +30,8 @@ export type ApplyPatchVerifyFailure = {
 export type ApplyPatchVerification = {
 	checks: number;
 	scannedFiles: number;
+	/** Files in scope that could not be read as text (binary, unreadable, or over the size cap). */
+	skippedFiles: number;
 	failures: ApplyPatchVerifyFailure[];
 	warnings: string[];
 };
@@ -213,22 +215,27 @@ async function resolveScope(
 	return [];
 }
 
-type ScannedFile = { absolutePath: string; display: string; lines: string[] | undefined };
+type ScannedFile = {
+	absolutePath: string;
+	display: string;
+	lines: string[] | undefined;
+	skipped?: "binary" | "too-large" | "unreadable" | undefined;
+};
 
 async function readScannedFile(cwd: string, absolutePath: string): Promise<ScannedFile> {
 	const display = toDisplayPath(cwd, absolutePath);
 	try {
 		const info = await stat(absolutePath);
 		if (info.size > MAX_FILE_BYTES) {
-			return { absolutePath, display, lines: undefined };
+			return { absolutePath, display, lines: undefined, skipped: "too-large" };
 		}
 		const text = await readFile(absolutePath, "utf-8");
 		if (text.includes("\u0000")) {
-			return { absolutePath, display, lines: undefined };
+			return { absolutePath, display, lines: undefined, skipped: "binary" };
 		}
 		return { absolutePath, display, lines: text.split(/\r?\n/) };
 	} catch {
-		return { absolutePath, display, lines: undefined };
+		return { absolutePath, display, lines: undefined, skipped: "unreadable" };
 	}
 }
 
@@ -280,7 +287,14 @@ export async function runVerifications(
 		}
 	}
 
-	return { checks: checks.length, scannedFiles: scanned.size, failures, warnings };
+	const skipped = [...scanned.values()].filter((file) => file.skipped !== undefined);
+	if (skipped.length > 0) {
+		const shown = skipped.slice(0, 5).map((file) => file.display);
+		warnings.push(
+			`${skipped.length} file(s) in scope were not scanned (binary, unreadable, or larger than ${MAX_FILE_BYTES} bytes): ${shown.join(", ")}${skipped.length > shown.length ? ", …" : ""}`,
+		);
+	}
+	return { checks: checks.length, scannedFiles: scanned.size, skippedFiles: skipped.length, failures, warnings };
 }
 
 function collectHits(files: ScannedFile[], needle: string): { display: string; line: number }[] {

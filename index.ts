@@ -773,17 +773,6 @@ function createPatchDiff(oldContent: string, newContent: string): { diff: string
 	return { diff: output.join("\n"), added, removed };
 }
 
-async function readExistingFileForPreview(absolutePath: string): Promise<string> {
-	try {
-		return await readFile(absolutePath, "utf-8");
-	} catch (error) {
-		if (hasErrorCode(error, "ENOENT")) {
-			return "";
-		}
-		throw error;
-	}
-}
-
 function formatLineCountSummary(added: number, removed: number): string {
 	return `(+${added} -${removed})`;
 }
@@ -1195,34 +1184,43 @@ function formatPendingPatchPaths(patchText: string): string {
 }
 
 async function createPatchPreview(cwd: string, hunks: ParsedPatch[]): Promise<ApplyPatchPreview> {
-	const files: ApplyPatchPreviewFile[] = [];
+	// Preview the same cumulative state the real run will commit: a second section for the same
+	// file shows one combined diff, not two independent guesses.
+	const simulation = new PatchSimulation();
 	for (const hunk of hunks) {
-		const absolutePath = await resolvePatchPath(cwd, hunk.filePath);
-		if (hunk.type === "add") {
-			const oldContent = await readExistingFileForPreview(absolutePath);
-			const diff = createPatchDiff(oldContent, hunk.content);
-			files.push({ filePath: hunk.filePath, operation: oldContent.length > 0 ? "update" : "add", ...diff });
+		// Speculative: ambiguity is resolved to the first match, exactly like the legacy preview.
+		await simulateHunk(simulation, cwd, hunk, { rejectAmbiguous: false });
+	}
+
+	const files: ApplyPatchPreviewFile[] = [];
+	const moveTargets = new Set<string>();
+	for (const state of simulation.commitOrder()) {
+		if (state.moveTo !== undefined) {
+			moveTargets.add(resolvePatchPath(cwd, state.moveTo));
+		}
+	}
+	for (const state of simulation.commitOrder()) {
+		// The destination of a move is shown as part of the source's `movePath` entry.
+		if (moveTargets.has(state.absolutePath)) {
 			continue;
 		}
-
-		if (hunk.type === "delete") {
-			const oldContent = await readFile(absolutePath, "utf-8");
-			const diff = createPatchDiff(oldContent, "");
-			files.push({ filePath: hunk.filePath, operation: "delete", ...diff });
+		if (state.moveTo !== undefined) {
+			// A move is one entry for the source, with the content that moved and the destination.
+			const diff = createPatchDiff(state.baselineContent ?? "", state.movedContent ?? "");
+			files.push({
+				filePath: state.displayPath,
+				movePath: state.moveTo,
+				operation: state.baselineContent === null ? "add" : "update",
+				...diff,
+			});
 			continue;
 		}
-
-		const oldContent = await readFile(absolutePath, "utf-8");
-		const newContent =
-			// The preview is speculative and must not throw on an ambiguity the real run will either
-			// reject (and then hide) or resolve to the first match.
-			hunk.chunks.length === 0 ? oldContent : replaceChunks(oldContent, hunk.filePath, hunk.chunks, false).content;
-		if (hunk.movePath) {
-			await resolvePatchPath(cwd, hunk.movePath);
-		}
+		const oldContent = state.baselineContent ?? "";
+		const newContent = state.content ?? "";
 		const diff = createPatchDiff(oldContent, newContent);
-		const file = { filePath: hunk.filePath, operation: "update", ...diff } satisfies ApplyPatchPreviewFile;
-		files.push(hunk.movePath !== undefined ? { ...file, movePath: hunk.movePath } : file);
+		const operation: ApplyPatchOperation =
+			state.baselineContent === null ? "add" : state.content === null ? "delete" : "update";
+		files.push({ filePath: state.displayPath, operation, ...diff });
 	}
 
 	return {
@@ -1608,6 +1606,10 @@ type VirtualFileState = {
 	baselineExists: boolean;
 	baselineContent: string | null;
 	content: string | null;
+	/** Display path of the move destination, when this file is the source of a move. */
+	moveTo?: string | undefined;
+	/** Content written to the move destination (for the preview diff). */
+	movedContent?: string | undefined;
 };
 
 type SimulatedStep = {
@@ -1734,9 +1736,30 @@ async function simulateHunk(
 
 	if (hunk.movePath) {
 		const moveAbsolutePath = resolvePatchPath(cwd, hunk.movePath);
-		const moveState = await simulation.get(moveAbsolutePath, hunk.movePath);
-		state.content = null;
-		moveState.content = nextContent;
+		if (moveAbsolutePath === absolutePath) {
+			state.content = nextContent;
+		} else {
+			let moveState: VirtualFileState;
+			try {
+				moveState = await simulation.get(moveAbsolutePath, hunk.movePath);
+			} catch (error) {
+				if (hasErrorCode(error, "EISDIR")) {
+					throw new PatchApplicationError(
+						`Move target already exists: ${hunk.movePath}. Delete File first if replacing it is intended, or choose another path.`,
+					);
+				}
+				throw error;
+			}
+			if (moveState.content !== null) {
+				throw new PatchApplicationError(
+					`Move target already exists: ${hunk.movePath}. Delete File first if replacing it is intended, or choose another path.`,
+				);
+			}
+			state.content = null;
+			moveState.content = nextContent;
+			state.moveTo = hunk.movePath;
+			state.movedContent = nextContent;
+		}
 		return {
 			summary: `move: ${hunk.filePath} -> ${hunk.movePath}`,
 			appliedFile: hunk.movePath,
