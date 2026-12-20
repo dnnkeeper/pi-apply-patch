@@ -119,6 +119,7 @@ arrays, so this is the common real-world failure, and silence would be a lie.
 - **Concurrent changes abort the commit.** Before the first write, every touched file is re-read; if it no longer matches what validation saw, the whole patch is refused with "File changed on disk while the patch was being prepared" and nothing is written.
 - **No silent overwrite.** `Add File` onto a path that still exists is rejected together with the whole patch; use `Update File`, or `Delete File` first (in this call or an earlier one). The same guard applies to `*** Move to:`: an existing destination is rejected unless it was deleted earlier in the same patch.
 - **A missing final newline stays missing.** Editing a file that does not end with an EOL does not add one, so the edit does not produce a spurious EOF diff.
+- **Text only.** `Update File` and `Move to` refuse files that are not UTF-8 text (NUL bytes) or exceed the 8 MB apply_patch limit; `Delete File` still works on any file.
 - **Ambiguity is rejected.** By default, a chunk whose context lines match several places fails the whole patch before anything is written, and the error lists the duplicate line numbers. Set `ambiguous: "first"` to restore legacy behaviour: apply at the first match and emit a warning.
 - **No-ops are reported.** A hunk that leaves the file byte-identical is reported as a no-op instead of a silent success.
 - **Fuzzy matches are reported.** A hunk that only matched after ignoring trailing whitespace, indentation, or typographic variants returns a `FUZZ` note naming the file and line. When indentation differs and a delta can be inferred, added lines are re-indented to the file; otherwise the note warns that the delta could not be inferred. Context lines are never rewritten.
@@ -180,7 +181,7 @@ node lab/verify.test.mjs        # verify.ts: scopes, globs, needles, skipped-fil
 node lab/description.test.mjs   # the description's worked example must apply; every rule it states must hold — 26 checks
 node lab/claims.test.mjs        # behavioural claims in the docs: rewrite routes, @@ anchors, verify gating — 11 checks
 node lab/partial-anchors.test.mjs # prefix/suffix/contains anchors, partial context, ambiguity, CRLF — 22 checks
-node lab/atomicity.test.mjs     # cumulative validation, BOM, fuzz re-indent, no partial writes — 43 checks
+node lab/atomicity.test.mjs     # cumulative validation, BOM, fuzz re-indent, no partial writes — 50 checks
 node lab/ambiguity.test.mjs     # ambiguous-anchor policy, execute wiring and config-file merging — 26 checks
 node lab/preview.test.mjs       # preview bounds, composition, moves: hunked diff, caps, long lines — 20 checks
 node lab/render.test.mjs        # TUI renderer: diff colours, collapse/expand, failures, CRLF — 35 checks

@@ -173,6 +173,25 @@ const resultText = toolResult.content.map((block) => (typeof block.text === "str
 check("fuzz note is in the tool result text", /re-indented/.test(resultText), resultText);
 check("the fuzz line starts with the file name", /visible\.txt: line 1/.test(resultText), resultText);
 
+// 13. Binary and oversized files are refused for content edits; Delete still works.
+const binaryBytes = Buffer.from([0, 1, 2, 3]);
+await writeFile(path.join(ROOT, "bin.dat"), binaryBytes);
+const binaryEdit = await applyPatchDetailed(ROOT, P("*** Update File: bin.dat\n@@\n-a\n+b"));
+check("binary update is rejected", binaryEdit.failures.length === 1 && /binary|NUL/.test(binaryEdit.failures[0].message), JSON.stringify(binaryEdit.failures));
+check("binary file is untouched", Buffer.compare(await readFile(path.join(ROOT, "bin.dat")), binaryBytes) === 0);
+
+const binaryMove = await applyPatchDetailed(ROOT, P("*** Update File: bin.dat\n*** Move to: bin-moved.dat"));
+check("binary move is rejected", binaryMove.failures.length === 1 && /binary|NUL/.test(binaryMove.failures[0].message), JSON.stringify(binaryMove.failures));
+
+const binaryDelete = await applyPatchDetailed(ROOT, P("*** Delete File: bin.dat"));
+check("binary delete is allowed", binaryDelete.failures.length === 0, JSON.stringify(binaryDelete.failures));
+check("binary delete removed the file", await readFile(path.join(ROOT, "bin.dat")).then(() => false, () => true));
+
+await writeFile(path.join(ROOT, "large.txt"), `${"a".repeat(8 * 1024 * 1024)}\ntarget\n`);
+const largeEdit = await applyPatchDetailed(ROOT, P("*** Update File: large.txt\n@@\n-target\n+TARGET"));
+check("oversized update is rejected", largeEdit.failures.length === 1 && /limit/.test(largeEdit.failures[0].message), JSON.stringify(largeEdit.failures));
+check("oversized file is untouched", (await read("large.txt")).endsWith("\ntarget\n"));
+
 await rm(ROOT, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

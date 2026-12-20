@@ -535,15 +535,20 @@ function seekSequence(
 		return true;
 	};
 
-	const passes: Array<{ transform: (text: string) => string; fuzz: 0 | 1 | 100 | 10000 }> = [
-		{ transform: (text) => text, fuzz: 0 },
+	const passes: Array<{ transform: ((text: string) => string) | undefined; fuzz: 0 | 1 | 100 | 10000 }> = [
+		// Pass 0 compares the original arrays: copying them with an identity transform only
+		// doubles the allocation for the common exact-match case.
+		{ transform: undefined, fuzz: 0 },
 		{ transform: (text) => text.trimEnd(), fuzz: 1 },
 		{ transform: (text) => text.trim(), fuzz: 100 },
 		{ transform: normalizeSeekLine, fuzz: 10000 },
 	];
 	for (const pass of passes) {
-		const preparedLines = lines.map(pass.transform);
-		const preparedPattern = pattern.map((line) => ({ text: pass.transform(line.text), match: line.match }));
+		const preparedLines = pass.transform === undefined ? lines : lines.map(pass.transform);
+		const preparedPattern =
+			pass.transform === undefined
+				? pattern
+				: pattern.map((line) => ({ text: pass.transform?.(line.text) ?? line.text, match: line.match }));
 		for (let index = searchStart; index <= lastStart; index++) {
 			if (matchesPrepared(index, preparedLines, preparedPattern)) {
 				return { index, fuzz: pass.fuzz };
@@ -860,6 +865,9 @@ export function formatPatchPreview(
 	return lines.join("\n");
 }
 
+// Bounds the per-call preview cache: a long session must not retain every patch text it ever saw.
+const APPLY_PATCH_RENDER_STATE_LIMIT = 128;
+
 function getApplyPatchRenderState(toolCallId: string, cwd: string, patchText: string): ApplyPatchRenderState {
 	const existing = applyPatchRenderStates.get(toolCallId);
 	if (existing && existing.cwd === cwd && existing.patchText === patchText) {
@@ -868,6 +876,12 @@ function getApplyPatchRenderState(toolCallId: string, cwd: string, patchText: st
 
 	const nextState: ApplyPatchRenderState = { cwd, patchText, callText: formatInFlightCallText(patchText) };
 	applyPatchRenderStates.set(toolCallId, nextState);
+	if (applyPatchRenderStates.size > APPLY_PATCH_RENDER_STATE_LIMIT) {
+		const oldest = applyPatchRenderStates.keys().next().value;
+		if (oldest !== undefined) {
+			applyPatchRenderStates.delete(oldest);
+		}
+	}
 	return nextState;
 }
 
@@ -1668,6 +1682,27 @@ function failureFor(hunk: ParsedPatch, error: unknown): ApplyPatchFailure {
 	return { filePath: hunk.filePath, operation: hunk.type, message, code };
 }
 
+/** Content limit for update/move: a huge file is never a sane apply_patch target. */
+const MAX_APPLY_PATCH_TEXT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Refuse to rewrite a file that is not UTF-8 text, or is too large to be a deliberate patch target.
+ * Delete still works on any file: it only needs the path, not the content.
+ */
+function assertEditableText(content: string, filePath: string): void {
+	if (content.includes("\u0000")) {
+		throw new PatchApplicationError(
+			`Cannot edit ${filePath}: the file is binary or not UTF-8 text (contains NUL bytes). Nothing was written.`,
+		);
+	}
+	const bytes = Buffer.byteLength(content, "utf-8");
+	if (bytes > MAX_APPLY_PATCH_TEXT_BYTES) {
+		throw new PatchApplicationError(
+			`Cannot edit ${filePath}: ${bytes} bytes is above the ${MAX_APPLY_PATCH_TEXT_BYTES}-byte apply_patch limit. Use a targeted script or edit a smaller file.`,
+		);
+	}
+}
+
 async function simulateHunk(
 	simulation: PatchSimulation,
 	cwd: string,
@@ -1728,6 +1763,7 @@ async function simulateHunk(
 		throw new PatchApplicationError(`Failed to read file to update ${hunk.filePath}: file does not exist.`);
 	}
 	const currentContent = state.content;
+	assertEditableText(currentContent, hunk.filePath);
 	const chunkResult =
 		hunk.chunks.length === 0
 			? { content: currentContent, fuzz: 0, matches: 1, firstMatchLine: undefined, fuzzNotes: [] }
