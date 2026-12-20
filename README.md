@@ -283,7 +283,8 @@ inside the extension folder, then `/reload` in Pi.
 
 ## Files
 
-- `index.ts` — tool definition, cumulative apply engine, toolset command and config.
+- `index.ts` — tool definition, toolset command/config, and public re-exports.
+- `apply.ts` — matching, cumulative validation, commit and the legacy `applyPatch` API.
 - `parse.ts` — Codex-format patch parser (hunks, partial anchors, move/delete headers).
 - `render.ts` — diff previews, TUI rendering and the in-flight call summary.
 - `verify.ts` — post-write assertions (`verify`).
